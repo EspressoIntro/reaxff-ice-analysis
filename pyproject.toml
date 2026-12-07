@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reaxff-ice-analysis"
-version = "1.0"
+version = "1.1"
 description = "Post-process LAMMPS/ReaxFF trajectories of ion impacts on ice"
 readme = "README.md"
 authors = [{ name = "Weikai Cui" }]
@@ -17,4 +17,4 @@ reaxff-ice = "enhanced_md_analyzer_complete:main"
 reaxff-ensemble = "summarize_energy_ensembles:main"
 
 [tool.setuptools]
-py-modules = ["enhanced_md_analyzer_complete", "summarize_energy_ensembles"]
+py-modules = ["enhanced_md_analyzer_complete", "summarize_energy_ensembles", "reaxff_frames", "lunar_reference"]

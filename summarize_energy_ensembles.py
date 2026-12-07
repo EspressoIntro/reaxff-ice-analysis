@@ -34,6 +34,7 @@ class ManifestCase:
     run: int
     surface_csv: Path
     evolution_csv: Path
+    charge_comparison_csv: Optional[Path] = None
 
 
 @dataclass
@@ -41,13 +42,14 @@ class ProjectileState:
     timestep: int
     formula: str
     classification: str
-    charge: float
+    charge: Optional[float]
     confidence: float
     temporal_stability: float
     location: str
     monolayers_from_top: float
     atom_ids: str
     warnings: str
+    cho_connectivity: str = ""
 
 
 def to_int(value: object, default: int = 0) -> int:
@@ -112,6 +114,8 @@ def read_manifest(path: Path) -> List[ManifestCase]:
                     run=to_int(row["run"], -1),
                     surface_csv=Path((row["surface_csv"] or "").strip()),
                     evolution_csv=Path((row["evolution_csv"] or "").strip()),
+                    charge_comparison_csv=Path(row["charge_comparison_csv"])
+                    if row.get("charge_comparison_csv") else None,
                 )
             )
     return cases
@@ -134,6 +138,8 @@ def validate_manifest(cases: Sequence[ManifestCase], expected_runs: int, allow_i
         for label, path in (("surface", case.surface_csv), ("evolution", case.evolution_csv)):
             if not path.is_file() or path.stat().st_size == 0:
                 problems.append(f"missing/empty {label} CSV: energy={case.energy} run={case.run}: {path}")
+        if case.charge_comparison_csv is not None and not case.charge_comparison_csv.is_file():
+            problems.append(f"missing charge comparison for {case.energy} run {case.run}: {case.charge_comparison_csv}")
 
     for energy, runs in sorted(by_energy.items(), key=lambda item: energy_sort_key(item[0])):
         unique = sorted(set(runs))
@@ -187,51 +193,69 @@ def infer_projectile_id(rows_first_timestep: Sequence[dict]) -> int:
 
 
 def read_projectile_states(path: Path, requested_projectile_id: Optional[int]) -> Tuple[int, List[ProjectileState]]:
-    rows_by_t: Dict[int, List[dict]] = defaultdict(list)
-    with path.open("r", newline="", encoding="utf-8-sig") as handle:
+    projectile_id = requested_projectile_id
+    if projectile_id is None:
+        first_step, first_rows = None, []
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            for row in csv.DictReader(handle):
+                step = int(row["timestep"])
+                if first_step is None or step < first_step:
+                    first_step, first_rows = step, []
+                if first_step == step:
+                    first_rows.append(row)
+        projectile_id = infer_projectile_id(first_rows)
+
+    # Retain only the projectile rows from the potentially large surface CSV.
+    rows_by_t = {}
+    with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
-        required = {
-            "timestep", "molecular_formula", "classification", "total_charge",
-            "location", "atom_ids"
-        }
+        required = {"timestep", "molecular_formula", "classification", "total_charge", "location", "atom_ids"}
         missing = required.difference(reader.fieldnames or [])
         if missing:
             raise ValueError(f"{path}: missing columns {sorted(missing)}")
         for row in reader:
-            rows_by_t[to_int(row["timestep"])].append(row)
-
-    timesteps = sorted(rows_by_t)
-    if not timesteps:
-        raise ValueError(f"{path}: no surface-analysis rows")
-    projectile_id = requested_projectile_id
-    if projectile_id is None:
-        projectile_id = infer_projectile_id(rows_by_t[timesteps[0]])
+            if projectile_id in parse_atom_ids(row.get("atom_ids") or ""):
+                step = int(row["timestep"])
+                if step in rows_by_t:
+                    raise ValueError(f"{path}: projectile {projectile_id} appears in multiple clusters at timestep {step}")
+                rows_by_t[step] = row
 
     states: List[ProjectileState] = []
-    for timestep in timesteps:
-        matches = [r for r in rows_by_t[timestep] if projectile_id in parse_atom_ids(r.get("atom_ids") or "")]
-        if len(matches) > 1:
-            raise ValueError(f"{path}: projectile {projectile_id} appears in multiple clusters at timestep {timestep}")
-        if not matches:
-            continue
-        row = matches[0]
+    for timestep, row in sorted(rows_by_t.items()):
+        charge = to_float(row.get("total_charge"), math.nan)
         states.append(
             ProjectileState(
                 timestep=timestep,
                 formula=(row.get("molecular_formula") or "").strip(),
                 classification=(row.get("classification") or "").strip(),
-                charge=to_float(row.get("total_charge")),
+                charge=charge if math.isfinite(charge) else None,
                 confidence=to_float(row.get("confidence")),
                 temporal_stability=to_float(row.get("temporal_stability")),
                 location=(row.get("location") or "").strip(),
                 monolayers_from_top=to_float(row.get("monolayers_from_top")),
                 atom_ids=(row.get("atom_ids") or "").strip(),
                 warnings=(row.get("warnings") or "").strip(),
+                cho_connectivity=(row.get("cho_connectivity") or "").strip(),
             )
         )
     if not states:
         raise ValueError(f"{path}: projectile {projectile_id} not found in any frame")
     return projectile_id, states
+
+
+def final_charge_comparison(path, projectile_id, state):
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        rows = (r for r in csv.DictReader(handle) if int(r["timestep"]) == state.timestep
+                and int(r["atom_id"]) == projectile_id)
+        result = next(rows, None)
+        if result is None or next(rows, None) is not None or result["molecular_formula"] != state.formula:
+            raise ValueError(f"{path}: could not match a unique charge comparison to projectile "
+                             f"{projectile_id} at timestep {state.timestep}")
+    return {"projectile_charge_comparison_timestep": state.timestep,
+            "projectile_atom_reaxff_q_e": result["q_reaxff_e"],
+            "projectile_atom_gasteiger_neutral_q_e": result["q_gasteiger_neutral_e"],
+            "projectile_fragment_centered_rms_e": result["fragment_centered_rms_e"],
+            "projectile_reference_status": result["reference_status"]}
 
 
 def stable_tail_assignment(states: Sequence[ProjectileState], tail_frames: int) -> Tuple[ProjectileState, float, List[int]]:
@@ -345,6 +369,7 @@ def analyze_case(case: ManifestCase, projectile_id: Optional[int], tail_frames: 
         "projectile_final_classification": final_state.classification,
         "projectile_final_location": final_state.location,
         "projectile_final_charge": final_state.charge,
+        "projectile_final_cho_connectivity": final_state.cho_connectivity,
         "projectile_final_confidence": final_state.confidence,
         "projectile_final_temporal_stability": final_state.temporal_stability,
         "projectile_final_monolayers_from_top": final_state.monolayers_from_top,
@@ -365,6 +390,8 @@ def analyze_case(case: ManifestCase, projectile_id: Optional[int], tail_frames: 
         "has_warnings_final": int(bool(final_state.warnings.strip())),
         "final_warnings": final_state.warnings,
     }
+    if case.charge_comparison_csv is not None:
+        row.update(final_charge_comparison(case.charge_comparison_csv, pid, final_state))
     return row, species_rows, compress_transitions(states, case.energy, case.run)
 
 
@@ -590,7 +617,7 @@ def write_report(
         "- Wilson intervals quantify finite-sample uncertainty for the finite trajectory ensembles.",
         "- `H2O_permanent_drop` is initial minus final intact H2O. `H2O_maximum_temporary_drop` is initial minus the minimum intact-H2O count in the trajectory.",
         "- Formula labels are connectivity assignments from ReaxFF bond orders. Unusual formulas or ambiguous charge classes require structural inspection before chemical naming.",
-        "- Each trajectory contributes one observation to its energy ensemble.",
+        "- Each trajectory contributes one projectile outcome to the branching fractions.",
         "",
     ]
     (outdir / "ensemble_species_report.md").write_text("\n".join(lines), encoding="utf-8")
@@ -598,7 +625,7 @@ def write_report(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize all trajectories for each collision energy")
-    parser.add_argument("--version", action="version", version="%(prog)s 1.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.1")
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--outdir", required=True, type=Path)
     parser.add_argument("--expected-runs", type=int, default=30)
@@ -645,7 +672,8 @@ def main() -> None:
     if not args.allow_incomplete and any(n != args.expected_runs for n in success_counts.values()):
         raise SystemExit(f"Successful trajectory counts do not equal {args.expected_runs}: {dict(success_counts)}")
 
-    write_csv(args.outdir / "trajectory_summary.csv", trajectory_rows)
+    trajectory_fields = list(dict.fromkeys(key for row in trajectory_rows for key in row))
+    write_csv(args.outdir / "trajectory_summary.csv", trajectory_rows, trajectory_fields)
     write_csv(args.outdir / "projectile_transitions_all.csv", transition_rows)
     write_csv(args.outdir / "species_inventory_per_trajectory.csv", species_rows)
 

@@ -27,28 +27,35 @@ TAIL_FRAMES="${TAIL_FRAMES:-5}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ANALYZER="${SCRIPT_DIR}/enhanced_md_analyzer_complete.py"
 SUMMARIZER="${SCRIPT_DIR}/summarize_energy_ensembles.py"
-OUTDIR="${OUTDIR:-${ROOT}/energy_species_ensemble_1eV_5eV_10eV_30trj}"
 MODE="existing"
 RERUN_ENERGY=""
 
 case "${1:-}" in
     -h|--help)
-        echo "Usage: $0 [--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]"
+        echo "Usage: $0 [--charge-audit|--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]"
         echo "Set ROOT to the ensemble directory, EXPECTED_RUNS to the number of runs at each energy, and PROJECTILE_ID to the incoming carbon atom ID."
         exit 0
         ;;
-    --version) echo "1.0"; exit 0 ;;
+    --version) echo "1.1"; exit 0 ;;
     "") ;;
+    --charge-audit) MODE="audit" ;;
     --rerun-missing) MODE="missing" ;;
     --rerun-1eV) MODE="one_energy"; RERUN_ENERGY="1eV" ;;
     --rerun-5eV) MODE="one_energy"; RERUN_ENERGY="5eV" ;;
     --rerun-10eV) MODE="one_energy"; RERUN_ENERGY="10eV" ;;
     --rerun-all) MODE="all" ;;
     *)
-        echo "Usage: $0 [--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]" >&2
+        echo "Usage: $0 [--charge-audit|--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]" >&2
         exit 2
         ;;
 esac
+
+if [[ "${MODE}" == "audit" ]]; then
+    : "${LUNAR_DIR:?Set LUNAR_DIR to your LUNAR checkout}"
+    OUTDIR="${OUTDIR:-${ROOT}/energy_species_charge_audit}"
+else
+    OUTDIR="${OUTDIR:-${ROOT}/energy_species_ensemble_1eV_5eV_10eV_30trj}"
+fi
 
 checksum() {
     if command -v sha256sum >/dev/null; then
@@ -110,6 +117,10 @@ COMMON_ARGS=(
     --interface-threshold 0.30
 )
 
+if [[ "${MODE}" == "audit" ]]; then
+    COMMON_ARGS+=(--lunar-dir "${LUNAR_DIR}" --charge-atom-id "${PROJECTILE_ID}")
+fi
+
 first_nonempty_file() {
     local candidate
     for candidate in "$@"; do
@@ -141,7 +152,11 @@ run_analyzer() {
         > "${log_file}" 2>&1
 }
 
-printf 'energy,run,surface_csv,evolution_csv\n' > "${MANIFEST}"
+if [[ "${MODE}" == "audit" ]]; then
+    printf 'energy,run,surface_csv,evolution_csv,charge_comparison_csv\n' > "${MANIFEST}"
+else
+    printf 'energy,run,surface_csv,evolution_csv\n' > "${MANIFEST}"
+fi
 
 for energy in 1eV 5eV 10eV; do
     case "${energy}" in
@@ -202,7 +217,7 @@ for energy in 1eV 5eV 10eV; do
             "${run_dir}/analysis_${energy}_${run}_surface_evolution.csv")"
 
         rerun=0
-        if [[ "${MODE}" == "all" ]]; then
+        if [[ "${MODE}" == "all" || "${MODE}" == "audit" ]]; then
             rerun=1
         elif [[ "${MODE}" == "one_energy" && "${energy}" == "${RERUN_ENERGY}" ]]; then
             rerun=1
@@ -211,7 +226,12 @@ for energy in 1eV 5eV 10eV; do
         fi
 
         if [[ "${rerun}" -eq 1 ]]; then
-            prefix="${run_dir}/analysis_${run}"
+            if [[ "${MODE}" == "audit" ]]; then
+                mkdir -p "${OUTDIR}/runs/${energy}/${run}"
+                prefix="${OUTDIR}/runs/${energy}/${run}/analysis_${run}"
+            else
+                prefix="${run_dir}/analysis_${run}"
+            fi
             surface="${prefix}_surface_analysis.csv"
             evolution="${prefix}_surface_evolution.csv"
             run_analyzer "${energy}" "${run}" "${traj}" "${bonds}" "${type_map}" "${prefix}" \
@@ -222,7 +242,12 @@ for energy in 1eV 5eV 10eV; do
             printf '%s run %02d: surface=%s evolution=%s\n' \
                 "${energy}" "${run}" "${surface}" "${evolution}" >> "${MISSING}"
         fi
-        write_manifest_row "${energy}" "${run}" "${surface}" "${evolution}" >> "${MANIFEST}"
+        if [[ "${MODE}" == "audit" ]]; then
+            write_manifest_row "${energy}" "${run}" "${surface}" "${evolution}" \
+                "${prefix}_charge_comparison.csv" >> "${MANIFEST}"
+        else
+            write_manifest_row "${energy}" "${run}" "${surface}" "${evolution}" >> "${MANIFEST}"
+        fi
     done
 done
 
@@ -236,7 +261,13 @@ fi
 
 {
     echo "Canonical analyzer: ${ANALYZER}"
-    checksum "${ANALYZER}"
+    checksum "${ANALYZER}" "${SCRIPT_DIR}/reaxff_frames.py" "${SCRIPT_DIR}/lunar_reference.py"
+    if [[ "${MODE}" == "audit" ]]; then
+        checksum "${LUNAR_DIR}/src/atom_typing/hybridization.py" \
+                  "${LUNAR_DIR}/src/atom_typing/Gasteiger/Gasteiger_algorithm.py" \
+                  "${LUNAR_DIR}/src/atom_typing/Gasteiger/read_parameters.py" \
+                  "${LUNAR_DIR}/frc_files/Gasteiger_parameters.txt"
+    fi
     echo "Summarizer: ${SUMMARIZER}"
     checksum "${SUMMARIZER}"
     echo "ROOT1=${ROOT1}"

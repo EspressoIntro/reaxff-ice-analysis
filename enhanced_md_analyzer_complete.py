@@ -6,14 +6,19 @@ import argparse
 import csv
 import math
 import os
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import numpy as np
 from collections import defaultdict, Counter, deque
 from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
 from enum import Enum
 
-__version__ = "1.0"
+from lunar_reference import LunarReference, cho_connectivity, qtext
+from reaxff_frames import bond_frames, dump_frames, matched_frames, resolve_charges
+
+__version__ = "1.1"
 
 # Data structures
 
@@ -32,6 +37,7 @@ class Atom:
     position: Tuple[float, float, float]
     coordination: int = 0
     bond_orders: Dict[int, float] = None
+    charge_source: str = "trajectory"
     
     def __post_init__(self):
         if self.bond_orders is None:
@@ -49,9 +55,11 @@ class Cluster:
     temporal_stability: float = 0.0
     validation_warnings: List[str] = None
     surface_analysis: Dict = None
+    history_frames: int = 0
+    instantaneous_classification: str = ""
     
     def __post_init__(self):
-        self.total_charge = sum(atom.charge for atom in self.atoms)
+        self.total_charge = math.fsum(atom.charge for atom in self.atoms)
         self._calculate_center_of_mass()
         if self.validation_warnings is None:
             self.validation_warnings = []
@@ -104,13 +112,14 @@ def mic_delta(d: float, L: float) -> float:
 
 def distance_pbc(pos1: Tuple[float, float, float], 
                 pos2: Tuple[float, float, float], 
-                box: Tuple[float, float, float, float, float, float]) -> float:
+                box: Tuple[float, float, float, float, float, float],
+                periodic=(True, True, True)) -> float:
     xlo, xhi, ylo, yhi, zlo, zhi = box
     Lx, Ly, Lz = xhi - xlo, yhi - ylo, zhi - zlo
     
-    dx = mic_delta(pos1[0] - pos2[0], Lx)
-    dy = mic_delta(pos1[1] - pos2[1], Ly)
-    dz = mic_delta(pos1[2] - pos2[2], Lz)
+    dx = mic_delta(pos1[0] - pos2[0], Lx if periodic[0] else 0)
+    dy = mic_delta(pos1[1] - pos2[1], Ly if periodic[1] else 0)
+    dz = mic_delta(pos1[2] - pos2[2], Lz if periodic[2] else 0)
     
     return math.sqrt(dx*dx + dy*dy + dz*dz)
 
@@ -162,37 +171,43 @@ class EfficientTemporalClassifier:
         self.stability_threshold = stability_threshold
         self.oscillation_penalty = oscillation_penalty
         
-        self.classification_histories: Dict[str, deque] = defaultdict(
-            lambda: deque(maxlen=window_size)
-        )
-        self.confidence_histories: Dict[str, deque] = defaultdict(
-            lambda: deque(maxlen=window_size)
-        )
+        self.timestep = None
+        self.previous = {}
+        self.current = {}
     
-    def get_cluster_signature(self, cluster) -> str:
-        elements = sorted([atom.element for atom in cluster.atoms])
-        elem_str = ''.join(elements)
-        charge_rounded = round(cluster.total_charge * 2) / 2
-        
-        signature = f"{elem_str}_{charge_rounded}_{cluster.size}"
-        return signature
+    def start_frame(self, timestep):
+        if timestep != self.timestep:
+            self.previous, self.current = self.current, {}
+            self.timestep = timestep
+
+    def get_cluster_signature(self, cluster):
+        ids = tuple(sorted(atom.id for atom in cluster.atoms))
+        edges = tuple(sorted((atom.id, j) for atom in cluster.atoms
+                             for j in atom.bond_orders if atom.id < j))
+        return ids, edges
     
     def update_and_classify(self, cluster, timestep: int) -> Dict[str, float]:
+        self.start_frame(timestep)
         signature = self.get_cluster_signature(cluster)
-        
-        self.classification_histories[signature].append(cluster.classification.value)
-        self.confidence_histories[signature].append(cluster.confidence)
-        
-        if len(self.classification_histories[signature]) < 3:
+        history = self.previous.get(signature)
+        if history is None:
+            history = deque(maxlen=self.window_size), deque(maxlen=self.window_size)
+        classes, confidences = history
+        classes.append(cluster.classification.value)
+        confidences.append(cluster.confidence)
+        self.current[signature] = history
+        cluster.history_frames = len(classes)
+
+        if len(classes) < 3:
             return {
                 "final_classification": cluster.classification.value,
                 "temporal_confidence": cluster.confidence,
-                "stability_score": 1.0,
+                "stability_score": self._calculate_stability(list(classes)),
                 "correction_applied": False
             }
         
-        recent_classifications = list(self.classification_histories[signature])
-        recent_confidences = list(self.confidence_histories[signature])
+        recent_classifications = list(classes)
+        recent_confidences = list(confidences)
         
         stability_score = self._calculate_stability(recent_classifications)
         oscillation_detected = self._detect_oscillation(recent_classifications)
@@ -453,7 +468,7 @@ class ClusterClassifier:
                 ClusterType.NEUTRAL_MOLECULE: 0.4,
                 ClusterType.RADICAL: 0.1
             }
-        elif cluster.total_charge > self.charge_threshold:
+        elif cluster.total_charge > 0:
             confidence = min(1.0, total_charge)
             return {ClusterType.CATION: confidence * 0.6}
         else:
@@ -554,7 +569,17 @@ class EnhancedEfficientClassifier(ClusterClassifier):
         }
     
     def classify_with_temporal_validation(self, cluster, timestep: int) -> Dict:
-        basic_result = self.classify_cluster(cluster)
+        self.temporal_classifier.start_frame(timestep)
+        if not math.isfinite(cluster.total_charge):
+            cluster.classification = ClusterType.AMBIGUOUS
+            cluster.instantaneous_classification = cluster.classification.value
+            cluster.validation_warnings = ["Missing ReaxFF charge for one or more atoms"]
+            self.processing_stats['total_clusters'] += 1
+            self.processing_stats['warnings_raised'] += 1
+            return {"final_classification": "ambiguous", "validated": False,
+                    "warnings": cluster.validation_warnings}
+        self.classify_cluster(cluster)
+        cluster.instantaneous_classification = cluster.classification.value
         temporal_result = self.temporal_classifier.update_and_classify(cluster, timestep)
         final_result = self.physics_validator.quick_validate(cluster, temporal_result)
         
@@ -604,127 +629,15 @@ def parse_type_map(path: str) -> Dict[int, str]:
     return type_to_element
 
 def parse_lammpstrj(path: str, stride: int = 1):
-    with open(path, "r") as f:
-        lines = f.readlines()
-    
-    i = 0
-    frame_count = 0
-    n_lines = len(lines)
-    
-    while i < n_lines:
-        while i < n_lines and not lines[i].startswith("ITEM: TIMESTEP"):
-            i += 1
-        if i >= n_lines:
-            break
-        
-        timestep = int(lines[i + 1].strip())
-        i += 2
-        
-        if not lines[i].startswith("ITEM: NUMBER OF ATOMS"):
-            raise ValueError("Invalid trajectory format: missing NUMBER OF ATOMS")
-        n_atoms = int(lines[i + 1].strip())
-        i += 2
-        
-        if not lines[i].startswith("ITEM: BOX BOUNDS"):
-            raise ValueError("Invalid trajectory format: missing BOX BOUNDS")
-        box_lines = lines[i + 1:i + 4]
-        box = []
-        for line in box_lines:
-            vals = line.split()
-            box.extend([float(vals[0]), float(vals[1])])
-        box = tuple(box)
-        i += 4
-        
-        if not lines[i].startswith("ITEM: ATOMS"):
-            raise ValueError("Invalid trajectory format: missing ATOMS")
-        
-        columns = lines[i].split()[2:]
-        col_map = {col: idx for idx, col in enumerate(columns)}
-        
-        required_cols = ["id", "type", "x", "y", "z"]
-        for col in required_cols:
-            if col not in col_map:
-                raise ValueError(f"Missing required column: {col}")
-        
-        i += 1
-        
-        if frame_count % stride == 0:
-            atoms_data = []
-            for j in range(n_atoms):
-                parts = lines[i + j].split()
-                atom_id = int(parts[col_map["id"]])
-                atom_type = int(parts[col_map["type"]])
-                x = float(parts[col_map["x"]])
-                y = float(parts[col_map["y"]])
-                z = float(parts[col_map["z"]])
-                charge = float(parts[col_map["q"]]) if "q" in col_map else 0.0
-                
-                atoms_data.append({
-                    "id": atom_id,
-                    "type": atom_type,
-                    "position": (x, y, z),
-                    "charge": charge
-                })
-            
-            yield timestep, box, atoms_data
-        
-        i += n_atoms
-        frame_count += 1
+    """Compatibility iterator for callers using (step, bounds, atoms)."""
+    for frame in dump_frames(path, stride):
+        yield frame.step, frame.box, frame.atoms
+
 
 def parse_bonds_file(path: str) -> Dict[int, Dict[int, List[Tuple[int, float]]]]:
-    bonds_by_timestep = defaultdict(lambda: defaultdict(list))
-    
     if not path or not os.path.exists(path):
-        return bonds_by_timestep
-    
-    with open(path, "r") as f:
-        lines = f.readlines()
-    
-    current_timestep = None
-    
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        
-        if line.startswith("#"):
-            if "timestep" in line.lower():
-                parts = line.replace("#", "").split()
-                for i, part in enumerate(parts):
-                    if part.lower() == "timestep" and i + 1 < len(parts):
-                        try:
-                            current_timestep = int(parts[i + 1])
-                        except ValueError:
-                            pass
-                        break
-            continue
-        
-        if current_timestep is None:
-            continue
-        
-        parts = line.split()
-        if len(parts) < 7:
-            continue
-        
-        try:
-            atom_id = int(parts[0])
-            n_bonds = int(parts[2])
-            
-            if len(parts) < 3 + 2 * n_bonds + 1:
-                continue
-            
-            neighbor_start = 3
-            bo_start = neighbor_start + n_bonds + 1
-            
-            for i in range(n_bonds):
-                neighbor_id = int(parts[neighbor_start + i])
-                bond_order = float(parts[bo_start + i])
-                bonds_by_timestep[current_timestep][atom_id].append((neighbor_id, bond_order))
-                
-        except (ValueError, IndexError):
-            continue
-    
-    return bonds_by_timestep
+        return {}
+    return {frame.step: frame.neighbors for frame in bond_frames(path)}
 
 # Fragment reconstruction
 
@@ -753,9 +666,11 @@ class EnhancedClusterBuilder:
                       timestep: int, 
                       box: Tuple[float, float, float, float, float, float],
                       atoms_data: List[Dict],
-                      bonds_data: Dict[int, List[Tuple[int, float]]] = None) -> List[Cluster]:
+                      bonds_data: Dict[int, List[Tuple[int, float]]] = None,
+                      periodic=(True, True, True)) -> List[Cluster]:
         
         n_atoms = len(atoms_data)
+        self.classifier.temporal_classifier.start_frame(timestep)
         if n_atoms == 0:
             return []
         
@@ -775,35 +690,24 @@ class EnhancedClusterBuilder:
                 id=atom_data["id"],
                 element=element,
                 charge=atom_data["charge"],
+                charge_source=atom_data.get("charge_source", "trajectory"),
                 position=atom_data["position"]
             )
             atoms.append(atom)
             id_to_index[atom_data["id"]] = i
         
-        # Add bond order information if available
-        if bonds_data:
-            for atom in atoms:
-                if atom.id in bonds_data:
-                    for neighbor_id, bond_order in bonds_data[atom.id]:
-                        atom.bond_orders[neighbor_id] = bond_order
-        
-        # Build connectivity using Union-Find
+        # Merge directional entries, then apply the same accepted edges to
+        # fragment membership, coordination, and the Gasteiger calculation.
         uf = UnionFind(n_atoms)
-        coordination_counter = Counter()
-        
-        # Process bonds in order of strength (greedy approach)
-        all_bonds = []
-        for i, atom in enumerate(atoms):
-            for neighbor_id, bond_order in atom.bond_orders.items():
-                if neighbor_id in id_to_index:
-                    j = id_to_index[neighbor_id]
-                    if i < j:  # Avoid duplicate bonds
-                        all_bonds.append((i, j, bond_order, atom.element, atoms[j].element))
-        
-        # Sort by bond order (strongest first)
-        all_bonds.sort(key=lambda x: -x[2])
-        
-        for i, j, bond_order, elem_i, elem_j in all_bonds:
+        candidates = {}
+        for atom_id, neighbors in (bonds_data or {}).items():
+            for other, order in neighbors:
+                if atom_id != other and atom_id in id_to_index and other in id_to_index:
+                    key = (min(atom_id, other), max(atom_id, other))
+                    candidates[key] = max(order, candidates.get(key, -math.inf))
+        for (first, second), bond_order in sorted(candidates.items(), key=lambda item: (-item[1], item[0])):
+            i, j = id_to_index[first], id_to_index[second]
+            elem_i, elem_j = atoms[i].element, atoms[j].element
             # Check bond order threshold
             threshold = self.pair_thresholds.get((elem_i, elem_j), 
                         self.pair_thresholds.get((elem_j, elem_i), self.default_threshold))
@@ -816,7 +720,7 @@ class EnhancedClusterBuilder:
                           self.distance_caps.get((elem_j, elem_i), float('inf')))
             
             if distance_cap < float('inf'):
-                distance = distance_pbc(atoms[i].position, atoms[j].position, box)
+                distance = distance_pbc(atoms[i].position, atoms[j].position, box, periodic)
                 if distance > distance_cap:
                     continue
             
@@ -824,16 +728,15 @@ class EnhancedClusterBuilder:
             max_coord_i = self.max_coordination.get(elem_i, 20)
             max_coord_j = self.max_coordination.get(elem_j, 20)
             
-            if (coordination_counter[(i, elem_i)] >= max_coord_i or
-                coordination_counter[(j, elem_j)] >= max_coord_j):
+            if atoms[i].coordination >= max_coord_i or atoms[j].coordination >= max_coord_j:
                 continue
             
             # Form bond
-            if uf.union(i, j):
-                coordination_counter[(i, elem_i)] += 1
-                coordination_counter[(j, elem_j)] += 1
-                atoms[i].coordination += 1
-                atoms[j].coordination += 1
+            uf.union(i, j)
+            atoms[i].bond_orders[second] = bond_order
+            atoms[j].bond_orders[first] = bond_order
+            atoms[i].coordination += 1
+            atoms[j].coordination += 1
         
         # Create clusters from connected components
         components = uf.get_components()
@@ -866,55 +769,58 @@ class EnhancedClusterBuilder:
 
 # Output Functions
 
-def write_comprehensive_results(clusters: List[Cluster], output_prefix: str):
-    """Write comprehensive results including all functionality"""
-    
-    # Main surface analysis results
-    surface_output = f"{output_prefix}_surface_analysis.csv"
-    
-    fieldnames = [
-        "timestep", "cluster_id", "size", "molecular_formula", "total_charge",
-        "classification", "confidence", "temporal_stability", 
-        "location", "surface_fraction", "z_center", "z_min", "z_max", "z_span",
-        "distance_from_top_surface", "monolayers_from_top", 
-        "in_reactive_surface_layer", "surface_atoms", "bulk_atoms",
-        "atom_ids", "elements", "charges", "warnings"
-    ]
-    
-    with open(surface_output, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+SURFACE_FIELDS = [
+    "timestep", "cluster_id", "size", "molecular_formula", "total_charge",
+    "classification", "confidence", "temporal_stability", 
+    "location", "surface_fraction", "z_center", "z_min", "z_max", "z_span",
+    "distance_from_top_surface", "monolayers_from_top", 
+    "in_reactive_surface_layer", "surface_atoms", "bulk_atoms",
+    "atom_ids", "elements", "charges", "warnings", "charge_sources", "history_frames",
+    "instantaneous_classification", "cho_connectivity"
+]
+
+
+def surface_row(cluster):
+    sa = cluster.surface_analysis
+    return {
+        "timestep": cluster.timestep,
+        "cluster_id": cluster.cluster_id,
+        "size": cluster.size,
+        "molecular_formula": cluster.molecular_formula,
+        "total_charge": qtext(cluster.total_charge),
+        "classification": cluster.classification.value,
+        "confidence": f"{cluster.confidence:.3f}",
+        "temporal_stability": f"{cluster.temporal_stability:.3f}",
+        "location": sa.get("location", "unknown"),
+        "surface_fraction": f"{sa.get('surface_fraction', 0):.3f}",
+        "z_center": f"{sa.get('z_center', 0):.3f}",
+        "z_min": f"{sa.get('z_min', 0):.3f}",
+        "z_max": f"{sa.get('z_max', 0):.3f}",
+        "z_span": f"{sa.get('z_span', 0):.3f}",
+        "distance_from_top_surface": f"{sa.get('distance_from_top_surface', 0):.3f}",
+        "monolayers_from_top": f"{sa.get('monolayers_from_top', 0):.2f}",
+        "in_reactive_surface_layer": sa.get("in_reactive_surface_layer", False),
+        "surface_atoms": sa.get("surface_atoms", 0),
+        "bulk_atoms": sa.get("bulk_atoms", 0),
+        "atom_ids": ";".join(str(atom.id) for atom in cluster.atoms),
+        "elements": ";".join(atom.element for atom in cluster.atoms),
+        "charges": ";".join(qtext(atom.charge) for atom in cluster.atoms),
+        "charge_sources": ";".join(atom.charge_source for atom in cluster.atoms),
+        "history_frames": cluster.history_frames,
+        "instantaneous_classification": cluster.instantaneous_classification,
+        "cho_connectivity": cho_connectivity(cluster.atoms),
+        "warnings": ";".join(cluster.validation_warnings) if cluster.validation_warnings else ""
+    }
+
+
+def write_comprehensive_results(clusters, output_prefix):
+    path = f"{output_prefix}_surface_analysis.csv"
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=SURFACE_FIELDS)
         writer.writeheader()
-        
-        for cluster in clusters:
-            sa = cluster.surface_analysis
-            result = {
-                "timestep": cluster.timestep,
-                "cluster_id": cluster.cluster_id,
-                "size": cluster.size,
-                "molecular_formula": cluster.molecular_formula,
-                "total_charge": f"{cluster.total_charge:.3f}",
-                "classification": cluster.classification.value,
-                "confidence": f"{cluster.confidence:.3f}",
-                "temporal_stability": f"{cluster.temporal_stability:.3f}",
-                "location": sa.get("location", "unknown"),
-                "surface_fraction": f"{sa.get('surface_fraction', 0):.3f}",
-                "z_center": f"{sa.get('z_center', 0):.3f}",
-                "z_min": f"{sa.get('z_min', 0):.3f}",
-                "z_max": f"{sa.get('z_max', 0):.3f}",
-                "z_span": f"{sa.get('z_span', 0):.3f}",
-                "distance_from_top_surface": f"{sa.get('distance_from_top_surface', 0):.3f}",
-                "monolayers_from_top": f"{sa.get('monolayers_from_top', 0):.2f}",
-                "in_reactive_surface_layer": sa.get("in_reactive_surface_layer", False),
-                "surface_atoms": sa.get("surface_atoms", 0),
-                "bulk_atoms": sa.get("bulk_atoms", 0),
-                "atom_ids": ";".join(str(atom.id) for atom in cluster.atoms),
-                "elements": ";".join(atom.element for atom in cluster.atoms),
-                "charges": ";".join(f"{atom.charge:.3f}" for atom in cluster.atoms),
-                "warnings": ";".join(cluster.validation_warnings) if cluster.validation_warnings else ""
-            }
-            writer.writerow(result)
-    
-    return surface_output
+        writer.writerows(surface_row(c) for c in clusters)
+    return path
+
 
 def write_interface_summary(interface_data: Dict, surface_analyzer, output_prefix: str):
     """Write interface detection summary with topmost surface info"""
@@ -944,62 +850,94 @@ def write_interface_summary(interface_data: Dict, surface_analyzer, output_prefi
     
     return summary_file
 
-def analyze_surface_chemistry_evolution(all_clusters: List[Cluster], output_prefix: str):
-    """Analyze surface vs bulk chemistry evolution over time"""
-    clusters_by_time = defaultdict(list)
+EVOLUTION_FIELDS = ["timestep", "species", "surface_count", "bulk_count",
+                    "interface_count", "total_count"]
+BALANCE_FIELDS = ["timestep", "n_atoms", "n_q_trajectory", "n_q_bonds", "n_q_missing",
+                  "n_q_in_both", "sum_reaxff_q_e", "max_abs_dump_bonds_delta_e"]
+REFERENCE_FIELDS = ["timestep", "cluster_id", "molecular_formula", "cho_connectivity",
+                    "atom_id", "element", "charge_source", "q_reaxff_e", "fragment_q_reaxff_e",
+                    "reference_status", "hybridization", "q_gasteiger_neutral_e",
+                    "centered_delta_e", "fragment_centered_rms_e"]
+
+
+def evolution_rows(clusters, timestep):
+    counts = defaultdict(Counter)
+    for cluster in clusters:
+        species = f"{cluster.molecular_formula}_{cluster.classification.value}"
+        location = cluster.surface_analysis.get("location", "interface")
+        counts[species][location] += 1
+    for species, locations in sorted(counts.items()):
+        yield {"timestep": timestep, "species": species, "surface_count": locations["surface"],
+               "bulk_count": locations["bulk"], "interface_count": locations["interface"],
+               "total_count": sum(locations.values())}
+
+
+def analyze_surface_chemistry_evolution(all_clusters, output_prefix):
+    by_time = defaultdict(list)
     for cluster in all_clusters:
-        clusters_by_time[cluster.timestep].append(cluster)
-    
-    evolution_data = []
-    
-    for timestep in sorted(clusters_by_time.keys()):
-        clusters = clusters_by_time[timestep]
-        
-        surface_counts = Counter()
-        bulk_counts = Counter()
-        interface_counts = Counter()
-        
-        for cluster in clusters:
-            species_key = f"{cluster.molecular_formula}_{cluster.classification.value}"
-            location = cluster.surface_analysis.get("location", "unknown")
-            
-            if location == "surface":
-                surface_counts[species_key] += 1
-            elif location == "bulk":
-                bulk_counts[species_key] += 1
-            else:
-                interface_counts[species_key] += 1
-        
-        all_species = set(surface_counts.keys()) | set(bulk_counts.keys()) | set(interface_counts.keys())
-        
-        for species in all_species:
-            evolution_data.append({
-                "timestep": timestep,
-                "species": species,
-                "surface_count": surface_counts.get(species, 0),
-                "bulk_count": bulk_counts.get(species, 0),
-                "interface_count": interface_counts.get(species, 0),
-                "total_count": (surface_counts.get(species, 0) + 
-                              bulk_counts.get(species, 0) + 
-                              interface_counts.get(species, 0))
-            })
-    
-    evolution_file = f"{output_prefix}_surface_evolution.csv"
-    with open(evolution_file, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=[
-            "timestep", "species", "surface_count", "bulk_count", 
-            "interface_count", "total_count"
-        ])
+        by_time[cluster.timestep].append(cluster)
+    path = f"{output_prefix}_surface_evolution.csv"
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=EVOLUTION_FIELDS)
         writer.writeheader()
-        writer.writerows(evolution_data)
-    
-    return evolution_file
+        for timestep, clusters in sorted(by_time.items()):
+            writer.writerows(evolution_rows(clusters, timestep))
+    return path
+
+
+def analyze_trajectory(args, builder, reference):
+    prefix = Path(args.output_prefix)
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    fields = {"surface_analysis": SURFACE_FIELDS, "surface_evolution": EVOLUTION_FIELDS,
+              "charge_balance": BALANCE_FIELDS}
+    if reference is not None:
+        fields["charge_comparison"] = REFERENCE_FIELDS
+    classification_counts = Counter()
+    location_counts = Counter()
+    frame_count = 0
+    compared_fragments = 0
+    # Process one frame at a time. Only publish outputs after the full input succeeds.
+    with TemporaryDirectory(dir=prefix.parent) as scratch:
+        staged = Path(scratch) / prefix.name
+        with ExitStack() as stack:
+            writers = {}
+            for suffix, names in fields.items():
+                handle = stack.enter_context(open(f"{staged}_{suffix}.csv", "w", newline=""))
+                writers[suffix] = csv.DictWriter(handle, fieldnames=names)
+                writers[suffix].writeheader()
+            for frame, bonds in matched_frames(args.lammpstrj, args.bonds, args.stride):
+                if frame.tilted and builder.distance_caps:
+                    raise ValueError("Distance caps require an orthorhombic cell")
+                writers["charge_balance"].writerow(resolve_charges(frame, bonds))
+                clusters = builder.build_clusters(frame.step, frame.box, frame.atoms,
+                                                  bonds.neighbors, frame.periodic)
+                writers["surface_analysis"].writerows(surface_row(c) for c in clusters)
+                writers["surface_evolution"].writerows(evolution_rows(clusters, frame.step))
+                for c in clusters:
+                    classification_counts[c.classification.value] += 1
+                    location_counts[c.surface_analysis.get("location", "unknown")] += 1
+                if reference is not None:
+                    for c in clusters:
+                        if args.charge_atom_id is None or any(a.id == args.charge_atom_id for a in c.atoms):
+                            compared_fragments += 1
+                            writers["charge_comparison"].writerows(reference.rows(c, frame))
+                frame_count += 1
+        if frame_count == 0:
+            raise ValueError("No trajectory frames were analyzed")
+        if reference is not None and args.charge_atom_id is not None and not compared_fragments:
+            raise ValueError(f"Requested atom ID {args.charge_atom_id} was absent from all analyzed frames")
+        if builder.interface_data:
+            write_interface_summary(builder.interface_data, builder.surface_analyzer, staged)
+        for path in Path(scratch).iterdir():
+            os.replace(path, prefix.parent / path.name)
+    return frame_count, classification_counts, location_counts
+
 
 # Main Function
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Reconstruct fragments and track their locations in a LAMMPS/ReaxFF trajectory."
+        description="Reconstruct ice fragments from ReaxFF bond orders and compare their atomic charges."
     )
     
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -1013,6 +951,11 @@ def main():
     parser.add_argument("--max-coordination", action="append", default=[], help="Max coordination per element, e.g., 'H:1'")
     parser.add_argument("--distance-caps", action="append", default=[], help="Distance caps for pairs, e.g., 'C-O=1.70'")
     
+    parser.add_argument("--lunar-dir", metavar="DIR",
+                        help="LUNAR checkout for a per-atom neutral Gasteiger comparison")
+    parser.add_argument("--charge-atom-id", type=int, metavar="ID",
+                        help="Write the comparison only for the fragment containing this atom")
+
     # Surface analysis parameters
     parser.add_argument("--monolayer-thickness", type=float, default=3.5, help="Monolayer thickness in A (default: 3.5)")
     parser.add_argument("--surface-layers", type=int, default=4, help="Number of surface layers (default: 4)")
@@ -1022,6 +965,9 @@ def main():
     args = parser.parse_args()
     if args.stride < 1:
         parser.error("--stride must be at least 1")
+    if args.charge_atom_id is not None and not args.lunar_dir:
+        parser.error("--charge-atom-id requires --lunar-dir")
+    reference = LunarReference(args.lunar_dir) if args.lunar_dir else None
     
     print("Reading the atom type map and bond-order settings...")
     type_to_element = parse_type_map(args.type_map)
@@ -1067,58 +1013,29 @@ def main():
         interface_threshold=args.interface_threshold
     )
     
-    # Parse bonds file
-    print("Parsing bonds file...")
-    bonds_by_timestep = parse_bonds_file(args.bonds)
-    print(f"Found bond data for {len(bonds_by_timestep)} timesteps")
-    
-    # Process trajectory
-    print("Reading trajectory frames...")
-    all_clusters = []
-    timestep_count = 0
-    
-    for timestep, box, atoms_data in parse_lammpstrj(args.lammpstrj, args.stride):
-        timestep_count += 1
-        print(f"Processing timestep {timestep} ({timestep_count})", end='\r')
-        
-        bonds_data = bonds_by_timestep.get(timestep, {})
-        clusters = cluster_builder.build_clusters(timestep, box, atoms_data, bonds_data)
-        all_clusters.extend(clusters)
-    
-    print(f"\nProcessed {timestep_count} timesteps")
-    
-    Path(args.output_prefix).parent.mkdir(parents=True, exist_ok=True)
-    print("Writing fragment and species tables...")
-    surface_file = write_comprehensive_results(all_clusters, args.output_prefix)
-    evolution_file = analyze_surface_chemistry_evolution(all_clusters, args.output_prefix)
-    
-    # Write interface summary with topmost surface info
+    timestep_count, classification_counts, location_counts = analyze_trajectory(args, cluster_builder, reference)
+    total_clusters = sum(classification_counts.values())
+    surface_file = f"{args.output_prefix}_surface_analysis.csv"
+    evolution_file = f"{args.output_prefix}_surface_evolution.csv"
     if cluster_builder.interface_data:
-        summary_file = write_interface_summary(
-            cluster_builder.interface_data, 
-            cluster_builder.surface_analyzer, 
-            args.output_prefix
-        )
-    
+        summary_file = f"{args.output_prefix}_interface_summary.txt"
+
     # Get processing statistics
     stats = cluster_builder.get_classifier_stats()
     
     print("\nAnalysis complete.")
     print(f"Total timesteps processed: {timestep_count}")
-    print(f"Total clusters found: {len(all_clusters)}")
+    print(f"Total clusters found: {total_clusters}")
     
     # Classification statistics
-    classification_counts = Counter(c.classification.value for c in all_clusters)
-    location_counts = Counter(c.surface_analysis.get("location", "unknown") for c in all_clusters)
-    
     print(f"\nClassification Distribution:")
     for classification, count in classification_counts.most_common():
-        percentage = (count / len(all_clusters)) * 100
+        percentage = (count / total_clusters) * 100
         print(f"  {classification}: {count} ({percentage:.1f}%)")
     
     print(f"\nSurface Location Distribution:")
     for location, count in location_counts.most_common():
-        percentage = (count / len(all_clusters)) * 100
+        percentage = (count / total_clusters) * 100
         print(f"  {location}: {count} ({percentage:.1f}%)")
     
     # Temporal validation statistics
@@ -1137,9 +1054,11 @@ def main():
     print(f"\nOutput files generated:")
     print(f"  - {surface_file} (per-fragment classifications and coordinates)")
     print(f"  - {evolution_file} (surface vs bulk chemistry evolution)")
+    print(f"  - {args.output_prefix}_charge_balance.csv")
+    if reference is not None:
+        print(f"  - {args.output_prefix}_charge_comparison.csv")
     if 'summary_file' in locals():
         print(f"  - {summary_file} (interface summary with topmost surface)")
     
-
 if __name__ == "__main__":
     main()
