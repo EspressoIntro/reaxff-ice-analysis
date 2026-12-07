@@ -625,7 +625,7 @@ def write_report(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize all trajectories for each collision energy")
-    parser.add_argument("--version", action="version", version="%(prog)s 1.1")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.2")
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--outdir", required=True, type=Path)
     parser.add_argument("--expected-runs", type=int, default=30)

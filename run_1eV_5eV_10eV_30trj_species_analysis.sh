@@ -18,6 +18,7 @@ set -euo pipefail
 #   --rerun-5eV     regenerate all thirty 5 eV outputs
 #   --rerun-10eV    regenerate all thirty 10 eV outputs
 #   --rerun-all     regenerate all 90 analyzer outputs with one analyzer/settings set
+#   --ml-features   export fragment descriptors for each trajectory and write a manifest
 
 ROOT="${ROOT:-$PWD}"
 PYTHON="${PYTHON:-python3}"
@@ -32,20 +33,22 @@ RERUN_ENERGY=""
 
 case "${1:-}" in
     -h|--help)
-        echo "Usage: $0 [--charge-audit|--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]"
+        echo "Usage: $0 [--charge-audit|--ml-features|--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]"
         echo "Set ROOT to the ensemble directory, EXPECTED_RUNS to the number of runs at each energy, and PROJECTILE_ID to the incoming carbon atom ID."
+        echo "For --ml-features, set TRAJECTORY_PREFIX to distinguish independent ensembles."
         exit 0
         ;;
-    --version) echo "1.1"; exit 0 ;;
+    --version) echo "1.2"; exit 0 ;;
     "") ;;
     --charge-audit) MODE="audit" ;;
+    --ml-features) MODE="ml" ;;
     --rerun-missing) MODE="missing" ;;
     --rerun-1eV) MODE="one_energy"; RERUN_ENERGY="1eV" ;;
     --rerun-5eV) MODE="one_energy"; RERUN_ENERGY="5eV" ;;
     --rerun-10eV) MODE="one_energy"; RERUN_ENERGY="10eV" ;;
     --rerun-all) MODE="all" ;;
     *)
-        echo "Usage: $0 [--charge-audit|--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]" >&2
+        echo "Usage: $0 [--charge-audit|--ml-features|--rerun-missing|--rerun-1eV|--rerun-5eV|--rerun-10eV|--rerun-all]" >&2
         exit 2
         ;;
 esac
@@ -53,6 +56,8 @@ esac
 if [[ "${MODE}" == "audit" ]]; then
     : "${LUNAR_DIR:?Set LUNAR_DIR to your LUNAR checkout}"
     OUTDIR="${OUTDIR:-${ROOT}/energy_species_charge_audit}"
+elif [[ "${MODE}" == "ml" ]]; then
+    OUTDIR="${OUTDIR:-${ROOT}/energy_species_ml_features}"
 else
     OUTDIR="${OUTDIR:-${ROOT}/energy_species_ensemble_1eV_5eV_10eV_30trj}"
 fi
@@ -135,6 +140,10 @@ first_nonempty_file() {
 
 run_analyzer() {
     local energy="$1" run="$2" traj="$3" bonds="$4" type_map="$5" prefix="$6" log_file="$7"
+    local -a run_args=("${COMMON_ARGS[@]}")
+    if [[ "${MODE}" == "ml" ]]; then
+        run_args+=(--ml-features --trajectory-id "${TRAJECTORY_PREFIX:+${TRAJECTORY_PREFIX}-}${energy}-run${run}")
+    fi
     local f
     for f in "${traj}" "${bonds}" "${type_map}"; do
         if [[ ! -s "${f}" ]]; then
@@ -148,12 +157,14 @@ run_analyzer() {
         --bonds "${bonds}" \
         --type-map "${type_map}" \
         --output-prefix "${prefix}" \
-        "${COMMON_ARGS[@]}" \
+        "${run_args[@]}" \
         > "${log_file}" 2>&1
 }
 
 if [[ "${MODE}" == "audit" ]]; then
     printf 'energy,run,surface_csv,evolution_csv,charge_comparison_csv\n' > "${MANIFEST}"
+elif [[ "${MODE}" == "ml" ]]; then
+    printf 'energy,run,surface_csv,evolution_csv,ml_features_csv\n' > "${MANIFEST}"
 else
     printf 'energy,run,surface_csv,evolution_csv\n' > "${MANIFEST}"
 fi
@@ -217,7 +228,7 @@ for energy in 1eV 5eV 10eV; do
             "${run_dir}/analysis_${energy}_${run}_surface_evolution.csv")"
 
         rerun=0
-        if [[ "${MODE}" == "all" || "${MODE}" == "audit" ]]; then
+        if [[ "${MODE}" == "all" || "${MODE}" == "audit" || "${MODE}" == "ml" ]]; then
             rerun=1
         elif [[ "${MODE}" == "one_energy" && "${energy}" == "${RERUN_ENERGY}" ]]; then
             rerun=1
@@ -226,7 +237,7 @@ for energy in 1eV 5eV 10eV; do
         fi
 
         if [[ "${rerun}" -eq 1 ]]; then
-            if [[ "${MODE}" == "audit" ]]; then
+            if [[ "${MODE}" == "audit" || "${MODE}" == "ml" ]]; then
                 mkdir -p "${OUTDIR}/runs/${energy}/${run}"
                 prefix="${OUTDIR}/runs/${energy}/${run}/analysis_${run}"
             else
@@ -245,6 +256,9 @@ for energy in 1eV 5eV 10eV; do
         if [[ "${MODE}" == "audit" ]]; then
             write_manifest_row "${energy}" "${run}" "${surface}" "${evolution}" \
                 "${prefix}_charge_comparison.csv" >> "${MANIFEST}"
+        elif [[ "${MODE}" == "ml" ]]; then
+            write_manifest_row "${energy}" "${run}" "${surface}" "${evolution}" \
+                "${prefix}_ml_features.csv" >> "${MANIFEST}"
         else
             write_manifest_row "${energy}" "${run}" "${surface}" "${evolution}" >> "${MANIFEST}"
         fi
@@ -267,6 +281,9 @@ fi
                   "${LUNAR_DIR}/src/atom_typing/Gasteiger/Gasteiger_algorithm.py" \
                   "${LUNAR_DIR}/src/atom_typing/Gasteiger/read_parameters.py" \
                   "${LUNAR_DIR}/frc_files/Gasteiger_parameters.txt"
+    elif [[ "${MODE}" == "ml" ]]; then
+        checksum "${SCRIPT_DIR}/ml_features.py"
+        echo "TRAJECTORY_PREFIX=${TRAJECTORY_PREFIX:-}"
     fi
     echo "Summarizer: ${SUMMARIZER}"
     checksum "${SUMMARIZER}"

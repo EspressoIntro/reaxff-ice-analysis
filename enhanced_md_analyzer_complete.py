@@ -18,7 +18,7 @@ from enum import Enum
 from lunar_reference import LunarReference, cho_connectivity, qtext
 from reaxff_frames import bond_frames, dump_frames, matched_frames, resolve_charges
 
-__version__ = "1.1"
+__version__ = "1.2"
 
 # Data structures
 
@@ -892,6 +892,15 @@ def analyze_trajectory(args, builder, reference):
               "charge_balance": BALANCE_FIELDS}
     if reference is not None:
         fields["charge_comparison"] = REFERENCE_FIELDS
+    extractor = None
+    rescorer = None
+    if getattr(args, "ml_features", False) or getattr(args, "ml_model", None):
+        from ml_features import FEATURE_FIELDS, FragmentFeatures
+        extractor = FragmentFeatures(args.trajectory_id)
+        fields["ml_features"] = FEATURE_FIELDS
+        if getattr(args, "ml_model", None):
+            from ml_rescore import Rescorer
+            rescorer = Rescorer(args.ml_model)
     classification_counts = Counter()
     location_counts = Counter()
     frame_count = 0
@@ -913,6 +922,8 @@ def analyze_trajectory(args, builder, reference):
                                                   bonds.neighbors, frame.periodic)
                 writers["surface_analysis"].writerows(surface_row(c) for c in clusters)
                 writers["surface_evolution"].writerows(evolution_rows(clusters, frame.step))
+                if extractor is not None:
+                    writers["ml_features"].writerows(extractor.rows(frame, clusters))
                 for c in clusters:
                     classification_counts[c.classification.value] += 1
                     location_counts[c.surface_analysis.get("location", "unknown")] += 1
@@ -926,6 +937,8 @@ def analyze_trajectory(args, builder, reference):
             raise ValueError("No trajectory frames were analyzed")
         if reference is not None and args.charge_atom_id is not None and not compared_fragments:
             raise ValueError(f"Requested atom ID {args.charge_atom_id} was absent from all analyzed frames")
+        if rescorer is not None:
+            rescorer.write_predictions([Path(f"{staged}_ml_features.csv")], Path(f"{staged}_ml_predictions.csv"))
         if builder.interface_data:
             write_interface_summary(builder.interface_data, builder.surface_analyzer, staged)
         for path in Path(scratch).iterdir():
@@ -955,6 +968,11 @@ def main():
                         help="LUNAR checkout for a per-atom neutral Gasteiger comparison")
     parser.add_argument("--charge-atom-id", type=int, metavar="ID",
                         help="Write the comparison only for the fragment containing this atom")
+    parser.add_argument("--ml-features", action="store_true",
+                        help="Export fragment descriptors for supervised charge or radical review")
+    parser.add_argument("--trajectory-id", help="Unique physical trajectory ID for matching reference labels")
+    parser.add_argument("--ml-model", type=Path, metavar="MODEL",
+                        help="Export descriptors and audit labels with a trained reaxff-ml model")
 
     # Surface analysis parameters
     parser.add_argument("--monolayer-thickness", type=float, default=3.5, help="Monolayer thickness in A (default: 3.5)")
@@ -967,6 +985,8 @@ def main():
         parser.error("--stride must be at least 1")
     if args.charge_atom_id is not None and not args.lunar_dir:
         parser.error("--charge-atom-id requires --lunar-dir")
+    if (args.ml_features or args.ml_model) and not (args.trajectory_id or "").strip():
+        parser.error("--ml-features and --ml-model require a nonempty --trajectory-id")
     reference = LunarReference(args.lunar_dir) if args.lunar_dir else None
     
     print("Reading the atom type map and bond-order settings...")
@@ -1013,7 +1033,10 @@ def main():
         interface_threshold=args.interface_threshold
     )
     
-    timestep_count, classification_counts, location_counts = analyze_trajectory(args, cluster_builder, reference)
+    try:
+        timestep_count, classification_counts, location_counts = analyze_trajectory(args, cluster_builder, reference)
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"{parser.prog}: {error}\n")
     total_clusters = sum(classification_counts.values())
     surface_file = f"{args.output_prefix}_surface_analysis.csv"
     evolution_file = f"{args.output_prefix}_surface_evolution.csv"
@@ -1057,6 +1080,10 @@ def main():
     print(f"  - {args.output_prefix}_charge_balance.csv")
     if reference is not None:
         print(f"  - {args.output_prefix}_charge_comparison.csv")
+    if args.ml_features or args.ml_model:
+        print(f"  - {args.output_prefix}_ml_features.csv")
+    if args.ml_model:
+        print(f"  - {args.output_prefix}_ml_predictions.csv")
     if 'summary_file' in locals():
         print(f"  - {summary_file} (interface summary with topmost surface)")
     

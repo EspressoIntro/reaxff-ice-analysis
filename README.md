@@ -1,10 +1,10 @@
-# ReaxFF ice analysis · v1.1
+# ReaxFF ice analysis · v1.2
 
 Reconstruct fragments from LAMMPS/ReaxFF trajectories of ion impacts on ice. The analyzer records atom IDs, molecular formulas, candidate ion and radical classes, and the location of each fragment relative to the ice surface. The ensemble tool follows a projectile carbon atom and summarizes product branching and water loss by collision energy.
 
-Version 1.1 adds an optional per-atom comparison with LUNAR's neutral Gasteiger charges. Saved LAMMPS charges determine fragment net charge. The Gasteiger reference describes the charge distribution for the same connectivity.
+Version 1.2 adds an optional LightGBM workflow for reviewing ambiguous fragment assignments. Train separate models for charge state and radical character using independently labeled trajectories. Predictions go to a review CSV. The ensemble tables continue to use the rule-based classifications. The optional LUNAR comparison from v1.1 gives per-atom neutral Gasteiger charges for the same connectivity.
 
-[Download v1.1 source](https://github.com/EspressoIntro/reaxff-ice-analysis/archive/refs/heads/release/v1.1.zip) · [Download v1.0 baseline](https://github.com/EspressoIntro/reaxff-ice-analysis/archive/refs/heads/release/v1.0.zip)
+[Download v1.2 source](https://github.com/EspressoIntro/reaxff-ice-analysis/archive/refs/heads/release/v1.2.zip) · [v1.1 Gasteiger update](https://github.com/EspressoIntro/reaxff-ice-analysis/archive/refs/heads/release/v1.1.zip) · [v1.0 baseline](https://github.com/EspressoIntro/reaxff-ice-analysis/archive/refs/heads/release/v1.0.zip)
 
 ## First run
 
@@ -19,6 +19,17 @@ reaxff-ice --lammpstrj examples/ice.lammpstrj --bonds examples/bonds.reax --type
 Open `results/demo_surface_analysis.csv`. In the two illustrative frames, carbon atom 3001 is isolated at timestep 0 and belongs to CO at timestep 100. The other fragment changes from H₂O to H₂. The coordinates and charges in this example are constructed for checking the file formats and installation. They are unsuitable for estimating reaction yields.
 
 If you already have Python and NumPy, you can run `python enhanced_md_analyzer_complete.py` with the same arguments. Run `reaxff-ice --help` or `reaxff-ensemble --help` to see all options.
+
+### Try the machine-learning workflow
+
+Export the four example fragments and create a reference-label sheet with the base installation.
+
+```shell
+reaxff-ice --lammpstrj examples/ice.lammpstrj --bonds examples/bonds.reax --type-map examples/atom_types.csv --trajectory-id demo --ml-features --output-prefix results/demo
+reaxff-ml labels --features results/demo_ml_features.csv --out results/labels.csv
+```
+
+Open `results/labels.csv` to see how each assignment is keyed to its trajectory, timestep and atom IDs. To train or apply a classifier, install the optional dependency with `python -m pip install ".[ml]"`. Training requires independent reference assignments from multiple trajectories. This release includes the training and scoring code. [ML training and scoring guide](docs/machine-learning.md)
 
 ## Analyze your own trajectory
 
@@ -38,6 +49,8 @@ The default bond-order cutoff is 0.30. Repeat `--pair-thresholds` for pair-speci
 | `_interface_summary.txt` | Surface positions and density-profile settings. |
 | `_charge_balance.csv` | Total saved charge at each timestep, counts by source, and the largest difference between dump and bond-file charges. |
 | `_charge_comparison.csv` | With LUNAR enabled, per-atom ReaxFF and neutral Gasteiger charges, hybridization, reference status and centered differences. |
+| `_ml_features.csv` | With `--ml-features` or `--ml-model`, one row per fragment and sampled timestep with composition, charge, bond orders and changes since the previous frame. |
+| `_ml_predictions.csv` | With `--ml-model`, the model probabilities, review status, suggested label when eligible, and model fingerprint. |
 
 ## Compare charges with LUNAR
 
@@ -74,6 +87,8 @@ ROOT=/path/to/Collision_SIM PROJECTILE_ID=3001 EXPECTED_RUNS=30 bash run_1eV_5eV
 The runner defaults to the current working directory for `ROOT`. Override `ROOT1`, `ROOT5` or `ROOT10` to point to other energy directories. Set `PYTHON` to select a Python interpreter. With no mode flag, the runner summarizes existing per-run results. Use `--rerun-missing` to calculate missing results or `--rerun-1eV`, `--rerun-5eV` or `--rerun-10eV` to recalculate one energy. The rerun modes write `analysis_<run>*` in each input run directory. The final ensemble tables and `ensemble_species_report.md` go into `$ROOT/energy_species_ensemble_1eV_5eV_10eV_30trj/` by default. Set `OUTDIR` to change the ensemble output directory.
 
 For a charge comparison across all runs, set `LUNAR_DIR` and use `--charge-audit`. This mode writes per-run results under `$ROOT/energy_species_charge_audit/runs/` by default. The combined summary includes the last observed projectile charge and comparison status. The seven-observation fragment history is separate from the ensemble's final five-frame branching assignment.
+
+Use `--ml-features` to export training descriptors across the ensemble. Set `TRAJECTORY_PREFIX` to a distinct name for each ensemble you plan to combine. The default output directory is `$ROOT/energy_species_ml_features/`. Its manifest lists the feature file for each trajectory.
 
 For other energy sets or Windows users without Bash, run the Python analyzer for each trajectory and use `reaxff-ensemble` with a CSV manifest. The required header is `energy,run,surface_csv,evolution_csv`. Give numeric energy labels such as `3eV`, run numbers starting at 1, and absolute file paths or paths relative to your working directory. The bundled one-run manifest points to the quick-start results. Run the following from the source directory.
 

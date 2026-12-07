@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reaxff-ice-analysis"
-version = "1.1"
+version = "1.2"
 description = "Post-process LAMMPS/ReaxFF trajectories of ion impacts on ice"
 readme = "README.md"
 authors = [{ name = "Weikai Cui" }]
@@ -12,9 +12,17 @@ license = { file = "LICENSE" }
 requires-python = ">=3.8"
 dependencies = ["numpy"]
 
+[project.optional-dependencies]
+ml = ["lightgbm>=4.6,<5"]
+
+[project.urls]
+Repository = "https://github.com/EspressoIntro/reaxff-ice-analysis"
+Documentation = "https://github.com/EspressoIntro/reaxff-ice-analysis/tree/release/v1.2#readme"
+
 [project.scripts]
 reaxff-ice = "enhanced_md_analyzer_complete:main"
 reaxff-ensemble = "summarize_energy_ensembles:main"
+reaxff-ml = "ml_rescore:main"
 
 [tool.setuptools]
-py-modules = ["enhanced_md_analyzer_complete", "summarize_energy_ensembles", "reaxff_frames", "lunar_reference"]
+py-modules = ["enhanced_md_analyzer_complete", "summarize_energy_ensembles", "reaxff_frames", "lunar_reference", "ml_features", "ml_rescore"]
